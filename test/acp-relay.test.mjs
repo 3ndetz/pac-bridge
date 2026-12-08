@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { once } from 'node:events'
+import { EventEmitter, once } from 'node:events'
 import { access, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { WebSocket } from 'ws'
 import { attachAcpRelay } from '../src/acp-relay.mjs'
 import { connectSource, startAgent } from '../src/acp-transport.mjs'
 import { startSupervisedAgent } from '../src/supervised-agent.mjs'
 import { createAcpPeer } from '../src/acp-peer.mjs'
+import { openPacSession } from '../src/pac-session.mjs'
+import { spawnContained } from '../src/spawn-contained.mjs'
 
 async function setup(options = {}, port = 0) {
   const server = createServer()
@@ -26,6 +29,140 @@ async function setup(options = {}, port = 0) {
     new WebSocket(base + role, { headers: { authorization: `Bearer ${token}`, 'x-pac-name': name, ...(channel ? { 'x-pac-channel': channel } : {}) } })
   return { connect, url: base.replace(/\/acp-relay\/$/, ''), registrationCount: () => registrationCount, closeRegistration: () => registrationSocket?.destroy(), close: () => { relay.close(); server.close() } }
 }
+
+test('eight occupied slots return explicit busy until the owned worker exit is confirmed', { timeout: 10000 }, async () => {
+  const hub = await setup()
+  const workers = [], sources = [], requestedStops = []
+  const diagnostics = []
+  let agent
+  function fakeWorker() {
+    const worker = new EventEmitter()
+    worker.stdin = new PassThrough()
+    worker.stdout = new PassThrough()
+    worker.stderr = new PassThrough()
+    worker.pacOwnedExit = new Promise((resolve, reject) => {
+      worker.confirmExit = resolve
+      worker.rejectExit = reject
+    })
+    worker.stdin.on('data', data => worker.stdout.write(data))
+    workers.push(worker)
+    return worker
+  }
+  async function source() {
+    const stream = await connectSource({ url: hub.url, name: 'pac-one', token: 'source-secret' })
+    sources.push(stream)
+    return stream
+  }
+  async function echo(stream) {
+    const response = once(stream, 'data')
+    stream.write('synthetic')
+    assert.equal((await response)[0].toString(), 'synthetic')
+  }
+  async function busy() {
+    // The test deadline is shorter than the relay's readiness timeout.
+    await assert.rejects(openPacSession(await source(), { cwd: process.cwd(), timeoutMs: 1500 }),
+      { code: 'PAC_CONTROLLER_BUSY' })
+    assert.equal(workers.length, 8)
+  }
+  try {
+    agent = await startAgent({ url: hub.url, name: 'pac-one', token: 'agent-secret',
+      command: 'synthetic', spawnChild: fakeWorker, stopChild: worker => requestedStops.push(worker),
+      onError: error => diagnostics.push(error.message) })
+    for (let index = 0; index < 8; index++) await echo(await source())
+    await busy()
+    assert.deepEqual(requestedStops, [])
+
+    // A disconnected channel requests stop only on its own worker. Neither
+    // its close event nor a rejected ownership proof frees its slot.
+    const detached = sources[0]
+    detached.destroy()
+    await once(detached, 'close')
+    await busy()
+    assert.deepEqual(requestedStops, [workers[0]])
+    workers[0].emit('close')
+    workers[0].rejectExit(new Error('synthetic unknown ownership'))
+    await busy()
+    assert.ok(diagnostics.includes('Agent process-tree exit is unconfirmed; ownership retained'))
+
+    // A normal end with proof frees one slot and the other channels still work.
+    workers[1].emit('close')
+    workers[1].confirmExit()
+    await echo(await source())
+    await echo(sources[2])
+    assert.equal(workers.length, 9)
+    assert.deepEqual(requestedStops, [workers[0]])
+  } finally {
+    for (const stream of sources) stream.destroy()
+    for (const worker of workers) { worker.emit('close'); worker.confirmExit() }
+    agent?.close()
+    hub.close()
+  }
+})
+
+test('busy can only reject an unopened channel of the authenticated registration', { timeout: 5000 }, async () => {
+  const hub = await setup()
+  try {
+    const owner = hub.connect('register')
+    const other = hub.connect('register', 'pac-two')
+    await Promise.all([once(owner, 'open'), once(other, 'open')])
+    const open = once(owner, 'message')
+    const source = hub.connect('source')
+    await once(source, 'open')
+    const { channel } = JSON.parse((await open)[0])
+    const busy = JSON.stringify({ type: 'busy', channel })
+    const otherAck = once(other, 'pong')
+    other.send(busy)
+    other.ping()
+    await otherAck
+    const agent = hub.connect('agent', 'pac-one', channel)
+    await once(agent, 'open')
+    const ownerAck = once(owner, 'pong')
+    owner.send(busy)
+    owner.ping()
+    await ownerAck
+    agent.send('ready')
+    const message = once(source, 'message')
+    agent.send('connected')
+    assert.equal((await message)[0].toString(), 'connected')
+  } finally { hub.close() }
+})
+
+test('natural exit and detached stop release an actual owned Job slot', { skip: process.platform !== 'win32', timeout: 45000 }, async () => {
+  const hub = await setup()
+  const workers = [], sources = []
+  let agent
+  async function open() {
+    const stream = await connectSource({ url: hub.url, name: 'pac-one', token: 'source-secret' })
+    sources.push(stream)
+    const response = once(stream, 'data')
+    stream.write('hello')
+    assert.equal((await response)[0].toString(), 'hello')
+    return stream
+  }
+  try {
+    agent = await startAgent({ url: hub.url, name: 'pac-one', token: 'agent-secret', maxSessions: 1,
+      command: process.execPath, args: ['-e', 'process.stdin.on("data", data => { if (data.toString() === "exit") process.exit(0); process.stdout.write(data) }); setInterval(() => {}, 1000)'],
+      spawnChild(...args) {
+        const child = spawnContained(...args)
+        workers.push(child)
+        return child
+      } })
+    const first = await open()
+    first.write('exit')
+    await workers[0].pacOwnedExit
+    const second = await open()
+    second.destroy()
+    await workers[1].pacOwnedExit
+    const third = await open()
+    third.write('exit')
+    await workers[2].pacOwnedExit
+    assert.ok(workers.every(worker => worker.pacOwnedExitConfirmed === true))
+  } finally {
+    for (const stream of sources) stream.destroy()
+    await agent?.close()
+    hub.close()
+  }
+})
 
 test('relays MCP tool results and dynamic catalog notifications without rewriting', { timeout: 30000 }, async () => {
   const hub = await setup()

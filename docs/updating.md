@@ -31,3 +31,29 @@ before selecting that transport. Preserve the endpoint when advancing the provid
 revision; the Windows selector constructor does so and rejects invalid endpoints.
 This field does not make the currently restricted installer crash-safe, and does not
 establish installed acceptance or permit source MCP/plugin provenance discovery.
+
+## Controller capacity
+
+Deploy the matching source, relay and controller. A new relay accepts an older
+controller, which still times out when saturated. An explicit busy response
+requires a relay that understands the controller's registration reply. The
+source reports busy before submitting the model prompt. Admission does not queue
+or replay messages. The worker limit remains eight by default.
+
+Before switching an existing listener or controller, pause admission for its
+clients and verify that all affected channels have drained. A completed prompt
+can leave its channel and worker open for follow-up turns or background work.
+Age, PID, an empty task list, or the end of one prompt does not establish that
+a process can be stopped. If drain cannot be verified, keep the old generation
+running. A separate verified generation can be staged using the procedure above.
+
+On Windows and Linux, a detached channel requests stop through the original
+process owner. Release the worker slot only after confirmed owned exit. An
+unconfirmed exit keeps the slot reserved. Escalate a worker with no retained
+owner instead of terminating it by PID or command-line match.
+
+Before activation, test eight occupied slots, a temporary busy response, a
+confirmed worker exit, and a fresh open. After activation verify a new test
+channel and normal exit. For rollback, pause admission and drain the new
+generation first, then restore the previous relay, controller and source
+selectors together. Preserve session data and ownership state.

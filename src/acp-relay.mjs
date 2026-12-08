@@ -72,6 +72,16 @@ export function attachAcpRelay(server, { authorize, openTimeoutMs = 15000, maxBu
       if (role === 'register') {
         agents.set(name, ws)
         activeByRegistration.set(ws, new Set())
+        ws.on('message', (data, binary) => {
+          if (binary || data.length > 128) return
+          let reply
+          try { reply = JSON.parse(data.toString()) } catch { return }
+          if (reply?.type !== 'busy' || typeof reply.channel !== 'string' || !channelPattern.test(reply.channel)) return
+          const entry = pending.get(reply.channel)
+          if (!entry || entry.registration !== ws || entry.agent) return
+          cleanupPending(reply.channel)
+          entry.source.close(1013, 'PAC controller busy')
+        })
         ws.once('close', () => {
           if (agents.get(name) === ws) agents.delete(name)
           for (const [id, entry] of pending) if (entry.name === name) { cleanupPending(id); disconnect(entry.source, 'PAC disconnected'); if (entry.agent) disconnect(entry.agent, 'PAC disconnected') }

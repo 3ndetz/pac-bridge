@@ -345,7 +345,8 @@ export function createOpencodeProvider({ router, token, cwd, maxBodyBytes = 16 *
         ['PAC session state is uncertain; start a new session', 'PAC session state is uncertain. Archive this chat and review https://github.com/3ndetz/pac-bridge/blob/main/docs/recovery.md before continuing; do not replay the previous action.'],
         ['Unsupported PAC event; turn cannot be represented', 'This PAC event cannot be represented in OpenCode; the turn was interrupted and its outcome may be unknown.'],
       ])
-      const safeMessage = known.get(error?.message) || (hint === 'authentication'
+      const controllerBusy = phase === 'session-new' && error?.code === 'PAC_CONTROLLER_BUSY'
+      const safeMessage = (controllerBusy ? 'PAC controller busy; the model prompt was not sent. Send a new message when a slot is available.' : known.get(error?.message)) || (hint === 'authentication'
         ? 'PAC reported an authentication-related error; check the relay and controller sign-in. The turn was not retried; review any actions already started before resuming.'
         : `PAC turn failed (${category}, ${phase}); its outcome may be unknown. The turn was not retried.`)
       if (messages?.has(messageId)) messages.set(messageId, safeMessage)

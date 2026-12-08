@@ -426,7 +426,7 @@ client = createAcpPeer(Duplex.from({ readable: process.stdin, writable: process.
         } catch (error) {
           traceConnection('failed')
           state.remote?.close()
-          const code = sourceReady ? 'unavailable' : 'source_setup_failed'
+          const code = error?.code === 'PAC_CONTROLLER_BUSY' ? 'controller_busy' : sourceReady ? 'unavailable' : 'source_setup_failed'
           session.discoveryWarnings.push({ name: endpoint.name, code })
           const errno = typeof error?.code === 'string' && /^[A-Z0-9_]{1,32}$/.test(error.code) ? ` (${error.code})` : ''
           process.stderr.write(`PAC ${endpoint.name} unavailable: ${code}${errno}\n`)

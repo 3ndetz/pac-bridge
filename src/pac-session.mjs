@@ -12,8 +12,10 @@ export async function openPacSession(stream, { cwd, clientCapabilities = {}, met
   if (typeof cwd !== 'string' || !cwd) throw new Error('A PAC working directory is required')
   if (resumeSessionId !== undefined && (typeof resumeSessionId !== 'string' || !resumeSessionId)) throw new Error('Invalid PAC resume identity')
   const peer = createAcpPeer(stream, { onRequest, onNotification, timeoutMs })
+  let initializing = true
   try {
     const initialization = await peer.call('initialize', { protocolVersion: 1, clientCapabilities })
+    initializing = false
     if (initialization?.protocolVersion !== 1) throw new Error('Unsupported PAC ACP version')
     if (resumeSessionId && initialization.agentCapabilities?.loadSession !== true) throw new Error('PAC cannot load an existing session')
     const response = await peer.call(resumeSessionId ? 'session/load' : 'session/new', {
@@ -40,5 +42,11 @@ export async function openPacSession(stream, { cwd, clientCapabilities = {}, met
       drainNotifications() { return peer.drainNotifications() },
       close() { peer.close() },
     }
-  } catch (error) { peer.close(); throw error }
+  } catch (error) {
+    peer.close()
+    if (initializing && stream.pacRelayBusy === true) {
+      throw Object.assign(new Error('PAC controller busy; try a new turn later'), { code: 'PAC_CONTROLLER_BUSY' })
+    }
+    throw error
+  }
 }

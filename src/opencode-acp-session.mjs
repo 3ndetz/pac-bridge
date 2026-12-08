@@ -122,7 +122,14 @@ export async function openOpencodeAcpSession({ command, args, env, cwd, model, r
     if (resumeSessionId && id !== resumeSessionId) throw new Error('ACP returned a different session identity')
     const option = opened.configOptions?.find((entry) => entry.id === 'model' || entry.category === 'model')
     const available = option?.options?.some((entry) => entry.value === model) || opened.models?.availableModels?.some((entry) => entry.modelId === model)
-    if (!available) throw new Error('Selected PAC model is unavailable')
+    if (!available) {
+      const provider = model.split('/', 1)[0].slice(4)
+      const warnings = opened._meta?.pacDiscoveryWarnings
+      if (Array.isArray(warnings) && warnings.some(entry => entry?.name === provider && entry.code === 'controller_busy')) {
+        throw Object.assign(new Error('PAC controller busy'), { code: 'PAC_CONTROLLER_BUSY' })
+      }
+      throw new Error('Selected PAC model is unavailable')
+    }
     async function selectModel(value) {
       if (option) {
         const selected = await peer.call('session/set_config_option', { sessionId: id, configId: option.id, value })

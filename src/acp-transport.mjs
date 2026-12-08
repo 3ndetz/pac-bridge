@@ -26,7 +26,12 @@ export async function connectSource({ url, name, token, signal }) {
   signal?.addEventListener('abort', abort, { once: true })
   try {
     await once(socket, 'open')
-    return createWebSocketStream(socket)
+    let stream
+    socket.once('close', (code, reason) => {
+      if (code === 1013 && reason.toString() === 'PAC controller busy') stream.pacRelayBusy = true
+    })
+    stream = createWebSocketStream(socket)
+    return stream
   } finally { signal?.removeEventListener('abort', abort) }
 }
 
@@ -41,15 +46,25 @@ export async function startAgent({ url, name, token, command, args = [], cwd, en
   const closed = new Promise(resolve => { resolveClosed = resolve })
   function checkClosed() { if (stopped && registrationClosed && active.size === 0) resolveClosed() }
   function release(session) { active.delete(session); checkClosed() }
+  function stopDetached(session) {
+    if (!session.child || session.stopRequested || session.childClosed) return
+    session.stopRequested = true
+    try { stopChild(session.child) } catch (error) { report(error) }
+  }
   const registration = connect(url, 'register', name, token)
   registration.on('error', report)
 
   registration.on('message', async (data) => {
     let request
     try { request = JSON.parse(data.toString()) } catch { return }
-    if (stopped || request.type !== 'open' || typeof request.channel !== 'string' || active.size >= maxSessions) return
+    if (stopped || request?.type !== 'open' || typeof request.channel !== 'string' || !/^[0-9a-f-]{36}$/.test(request.channel)) return
     if (typeof request.sourcePrincipal !== 'string' || !/^[0-9a-f]{64}$/.test(request.sourcePrincipal)) {
       report(new Error('PAC relay did not provide an authenticated source identity')); return
+    }
+    if (active.size >= maxSessions) {
+      registration.send(JSON.stringify({ type: 'busy', channel: request.channel }), (error) => { if (error) report(error) })
+      report(new Error('PAC controller busy: all worker slots occupied'))
+      return
     }
     const session = { socket: null, child: null }
     active.add(session)
@@ -58,7 +73,7 @@ export async function startAgent({ url, name, token, command, args = [], cwd, en
       session.socket = socket
       socket.on('error', report)
       await once(socket, 'open')
-      if (stopped) { release(session); socket.close(); return }
+      if (stopped || socket.readyState !== WebSocket.OPEN) { release(session); socket.close(); return }
       const stream = createWebSocketStream(socket)
       stream.on('error', report)
       const childEnv = { ...(env || process.env) }
@@ -72,8 +87,9 @@ export async function startAgent({ url, name, token, command, args = [], cwd, en
       child.stdin.on('error', (error) => { if (error.code !== 'EPIPE') report(error) })
       stream.pipe(child.stdin)
       child.stdout.pipe(stream)
-      stream.once('close', () => { try { stopChild(child) } catch (error) { report(error) } })
+      stream.once('close', () => stopDetached(session))
       child.once('close', () => {
+        session.childClosed = true
         if (child.pacOwnedExit) {
           child.pacOwnedExit.then(() => { release(session); stream.end() }, () => {
             report(new Error('Agent process-tree exit is unconfirmed; ownership retained')); stream.destroy()
@@ -84,15 +100,11 @@ export async function startAgent({ url, name, token, command, args = [], cwd, en
           stream.destroy()
         } else { release(session); stream.end() }
       })
-      socket.once('close', () => {
-        // A closed transport does not confirm the owned child's exit. Keep its
-        // capacity and stop ownership until the child's own close event.
-        try { stopChild(child) } catch (error) { report(error) }
-      })
+      socket.once('close', () => stopDetached(session))
       socket.send('ready')
     } catch (error) {
       if (!session.child) release(session)
-      else try { stopChild(session.child) } catch (stopError) { report(stopError) }
+      else stopDetached(session)
       session.socket?.terminate()
       report(error)
     }
@@ -101,7 +113,7 @@ export async function startAgent({ url, name, token, command, args = [], cwd, en
   function stopSessions() {
     for (const session of active) {
       session.socket?.terminate()
-      if (session.child) try { stopChild(session.child) } catch (error) { report(error) }
+      if (session.child) stopDetached(session)
       else release(session)
     }
   }
