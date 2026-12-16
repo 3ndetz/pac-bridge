@@ -181,14 +181,23 @@ async function attachInner(session) {
   // Waking /config loads the plugin; /clients confirms its connection, not just HTTP readiness.
   const token = readFileSync(resolve(secretDir, `brain-${name}.token`), 'utf8').trim();
   let ready = false;
-  const deadline = Date.now() + 60000;
+  const deadline = Date.now() + requestTimeoutMs;
+  let wakePending = false;
   while (Date.now() < deadline && !closed) {
     if (bodyError) throw bodyError;
     if (session.body.exitCode !== null || session.body.signalCode !== null) throw new Error('The target OpenCode process exited before PAC connected');
+    // The plugin can register while OpenCode is still building its config response.
+    if (!wakePending) {
+      wakePending = true;
+      void fetch(`http://127.0.0.1:${port}/config`, { signal: AbortSignal.timeout(10000) })
+        .then(response => response.body?.cancel())
+        .catch(() => {})
+        .finally(() => { wakePending = false; });
+    }
     try {
-      await fetch(`http://127.0.0.1:${port}/config`, { signal: AbortSignal.timeout(2000) });
-      const clients = await (await fetch(config.bridgeUrl + '/clients', { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000) })).json();
-      if ((Array.isArray(clients) ? clients : clients.clients || []).some(x => x.client === name)) { ready = true; break; }
+      const clients = await (await fetch(config.bridgeUrl + '/clients', { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(5000) })).json();
+      const entries = Array.isArray(clients) ? clients : clients.clients || [];
+      if (entries.some(x => x.client === name && x.info?.pid === session.body.pid)) { ready = true; break; }
     } catch {}
     await new Promise(yes => setTimeout(yes, 250));
   }
